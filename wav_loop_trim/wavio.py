@@ -10,12 +10,16 @@ crossfaded.
 
 from __future__ import annotations
 
+import os
 import struct
 from dataclasses import dataclass, field
-from typing import List, Optional, Sequence, Tuple
+from typing import Iterator, List, Optional, Sequence, Tuple
 
 SUPPORTED_BITS = (8, 16, 24, 32)
 FLOAT_BITS = (32, 64)
+# 65536 frames is 256 KiB per chunk at 16-bit stereo, and keeps peak memory independent of
+# the file length: inspect and trim read a big file a window at a time.
+DEFAULT_CHUNK_FRAMES = 65536
 FORMAT_PCM = 1
 FORMAT_FLOAT = 3
 FORMAT_EXTENSIBLE = 0xFFFE
@@ -308,54 +312,35 @@ def shift_chunks(
     return out
 
 
-def _read_chunks(raw: bytes, path: str) -> List[Tuple[str, bytes]]:
-    if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
-        raise WavError("%s: not a RIFF/WAVE file" % path)
-    chunks: List[Tuple[str, bytes]] = []
-    position = 12
-    while position + 8 <= len(raw):
-        chunk_id = raw[position : position + 4].decode("latin-1")
-        size = int.from_bytes(raw[position + 4 : position + 8], "little")
-        start = position + 8
-        end = start + size
-        if end > len(raw):
-            raise WavError("%s: truncated %r chunk" % (path, chunk_id))
-        chunks.append((chunk_id, raw[start:end]))
-        position = end + (size & 1)
-    return chunks
+@dataclass
+class WavHeader:
+    """Everything a WAV header says, without the audio body.
+
+    ``data_segments`` holds ``(file offset, byte length)`` for each ``data`` chunk, so a file
+    written with more than one data chunk reads back in the same order.
+    """
+
+    path: str
+    sample_rate: int
+    channels: int
+    bits: int
+    is_float: bool
+    width: int
+    data_segments: List[Tuple[int, int]]
+    frame_count: int
+    extra_chunks: List[Tuple[str, bytes]] = field(default_factory=list)
+
+    @property
+    def block_align(self) -> int:
+        return self.channels * self.width
+
+    @property
+    def data_bytes(self) -> int:
+        return sum(size for _offset, size in self.data_segments)
 
 
-def _parse_fmt(body: bytes, path: str) -> Tuple[int, int, int, int]:
-    """Return ``(format tag, channels, sample rate, bits)`` from a ``fmt `` chunk."""
-    if len(body) < 16:
-        raise WavError("%s: fmt chunk is too short" % path)
-    audio_format, channels, rate, _byte_rate, _block_align, bits = struct.unpack(
-        "<HHIIHH", body[:16]
-    )
-    if audio_format == FORMAT_EXTENSIBLE:
-        if len(body) < 40:
-            raise WavError("%s: extensible fmt chunk is too short" % path)
-        subformat = body[24:40]
-        if not subformat.endswith(_KSDATAFORMAT_TAIL):
-            raise WavError("%s: unknown extensible subformat" % path)
-        audio_format = int.from_bytes(subformat[:2], "little")
-    return audio_format, channels, rate, bits
-
-
-def read_wav(path: str) -> Wav:
-    """Read a PCM (8/16/24/32-bit) or IEEE float (32/64-bit) WAV, any channel count."""
-    try:
-        with open(str(path), "rb") as handle:
-            raw = handle.read()
-    except OSError as exc:
-        raise WavError("cannot read %s: %s" % (path, exc)) from exc
-
-    chunks = _read_chunks(raw, path)
-    fmt_body = next((body for chunk_id, body in chunks if chunk_id == "fmt "), None)
-    if fmt_body is None:
-        raise WavError("%s: missing fmt chunk" % path)
-    audio_format, channels, rate, bits = _parse_fmt(fmt_body, path)
-
+def _resolve_format(audio_format: int, channels: int, rate: int, bits: int, path: str) -> int:
+    """Validate a parsed ``fmt `` header and return the bytes per sample."""
     if audio_format == FORMAT_FLOAT:
         if bits not in FLOAT_BITS:
             raise WavError(
@@ -374,21 +359,280 @@ def read_wav(path: str) -> Wav:
         )
     if channels < 1 or rate < 1:
         raise WavError("%s: invalid header (channels=%d, rate=%d)" % (path, channels, rate))
+    return width
 
-    data = b"".join(body for chunk_id, body in chunks if chunk_id == "data")
-    samples = (
-        _decode_float(data, width) if audio_format == FORMAT_FLOAT else _decode(data, width)
-    )
-    usable = (len(samples) // channels) * channels
-    extra = [(chunk_id, body) for chunk_id, body in chunks if chunk_id not in ("fmt ", "data")]
-    return Wav(
+
+def read_header(path: str) -> WavHeader:
+    """Read only the header and chunk table of a WAV file; the audio body stays on disk."""
+    try:
+        with open(str(path), "rb") as handle:
+            file_size = os.fstat(handle.fileno()).st_size
+            head = handle.read(12)
+            if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+                raise WavError("%s: not a RIFF/WAVE file" % path)
+            position = 12
+            fmt_body: Optional[bytes] = None
+            data_segments: List[Tuple[int, int]] = []
+            extra: List[Tuple[str, bytes]] = []
+            while position + 8 <= file_size:
+                handle.seek(position)
+                chunk_header = handle.read(8)
+                if len(chunk_header) < 8:
+                    break
+                chunk_id = chunk_header[:4].decode("latin-1")
+                size = int.from_bytes(chunk_header[4:8], "little")
+                start = position + 8
+                end = start + size
+                if end > file_size:
+                    raise WavError("%s: truncated %r chunk" % (path, chunk_id))
+                if chunk_id == "data":
+                    data_segments.append((start, size))
+                else:
+                    body = handle.read(size)
+                    if chunk_id == "fmt ":
+                        fmt_body = body
+                    else:
+                        extra.append((chunk_id, body))
+                position = end + (size & 1)
+    except OSError as exc:
+        raise WavError("cannot read %s: %s" % (path, exc)) from exc
+
+    if fmt_body is None:
+        raise WavError("%s: missing fmt chunk" % path)
+    audio_format, channels, rate, bits = _parse_fmt(fmt_body, path)
+    width = _resolve_format(audio_format, channels, rate, bits, path)
+    block_align = channels * width
+    data_bytes = sum(size for _offset, size in data_segments)
+    return WavHeader(
+        path=str(path),
         sample_rate=rate,
         channels=channels,
         bits=bits,
-        samples=samples[:usable],
         is_float=audio_format == FORMAT_FLOAT,
+        width=width,
+        data_segments=data_segments,
+        frame_count=data_bytes // block_align,
         extra_chunks=extra,
     )
+
+
+def _read_logical(handle, header: WavHeader, start_byte: int, length: int) -> bytes:
+    """Read ``length`` bytes starting ``start_byte`` into the concatenated data chunks."""
+    out = bytearray()
+    remaining = length
+    position = start_byte
+    consumed = 0
+    for offset, size in header.data_segments:
+        if remaining <= 0:
+            break
+        if position >= consumed + size:
+            consumed += size
+            continue
+        within = position - consumed
+        take = min(size - within, remaining)
+        if take > 0:
+            handle.seek(offset + within)
+            out += handle.read(take)
+            remaining -= take
+            position += take
+        consumed += size
+    return bytes(out)
+
+
+def _decode_body(header: WavHeader, raw: bytes) -> List[float]:
+    if header.is_float:
+        return _decode_float(raw, header.width)
+    return _decode(raw, header.width)
+
+
+def read_wav(path: str) -> Wav:
+    """Read a PCM (8/16/24/32-bit) or IEEE float (32/64-bit) WAV, any channel count."""
+    header = read_header(path)
+    try:
+        with open(header.path, "rb") as handle:
+            pieces = []
+            for offset, size in header.data_segments:
+                handle.seek(offset)
+                pieces.append(handle.read(size))
+    except OSError as exc:
+        raise WavError("cannot read %s: %s" % (path, exc)) from exc
+    data = b"".join(pieces)
+    samples = _decode_body(header, data)
+    usable = (len(samples) // header.channels) * header.channels
+    return Wav(
+        sample_rate=header.sample_rate,
+        channels=header.channels,
+        bits=header.bits,
+        samples=samples[:usable],
+        is_float=header.is_float,
+        extra_chunks=list(header.extra_chunks),
+    )
+
+
+class WavSource:
+    """Frame-wise access to an in-memory :class:`Wav` for the scanning code."""
+
+    def __init__(self, wav: Wav) -> None:
+        self.wav = wav
+        self.path = ""
+        self.extra_chunks = list(wav.extra_chunks)
+
+    @property
+    def channels(self) -> int:
+        return self.wav.channels
+
+    @property
+    def sample_rate(self) -> int:
+        return self.wav.sample_rate
+
+    @property
+    def bits(self) -> int:
+        return self.wav.bits
+
+    @property
+    def is_float(self) -> bool:
+        return self.wav.is_float
+
+    @property
+    def frame_count(self) -> int:
+        return self.wav.frame_count
+
+    def chunks(
+        self, start: int = 0, stop: Optional[int] = None, chunk_frames: int = DEFAULT_CHUNK_FRAMES
+    ) -> Iterator[List[float]]:
+        channels = self.channels
+        limit = self.frame_count if stop is None else min(stop, self.frame_count)
+        start = max(0, start)
+        step = max(1, chunk_frames)
+        for begin in range(start, limit, step):
+            end = min(begin + step, limit)
+            yield self.wav.samples[begin * channels : end * channels]
+
+    def read_frames(self, start: int, stop: int) -> List[float]:
+        channels = self.channels
+        start = min(max(start, 0), self.frame_count)
+        stop = min(max(stop, start), self.frame_count)
+        return list(self.wav.samples[start * channels : stop * channels])
+
+
+class FileSource:
+    """Frame-wise access to a WAV on disk, reading chunk-by-chunk and never the whole body."""
+
+    def __init__(self, path: str) -> None:
+        self.header = read_header(path)
+        self.path = self.header.path
+        self.extra_chunks = list(self.header.extra_chunks)
+
+    @property
+    def channels(self) -> int:
+        return self.header.channels
+
+    @property
+    def sample_rate(self) -> int:
+        return self.header.sample_rate
+
+    @property
+    def bits(self) -> int:
+        return self.header.bits
+
+    @property
+    def is_float(self) -> bool:
+        return self.header.is_float
+
+    @property
+    def frame_count(self) -> int:
+        return self.header.frame_count
+
+    def chunks(
+        self, start: int = 0, stop: Optional[int] = None, chunk_frames: int = DEFAULT_CHUNK_FRAMES
+    ) -> Iterator[List[float]]:
+        limit = self.frame_count if stop is None else min(stop, self.frame_count)
+        position = min(max(start, 0), self.frame_count)
+        step = max(1, chunk_frames)
+        block = self.header.block_align
+        try:
+            with open(self.path, "rb") as handle:
+                while position < limit:
+                    count = min(step, limit - position)
+                    raw = _read_logical(handle, self.header, position * block, count * block)
+                    yield _decode_body(self.header, raw)
+                    position += count
+        except OSError as exc:
+            raise WavError("cannot read %s: %s" % (self.path, exc)) from exc
+
+    def read_frames(self, start: int, stop: int) -> List[float]:
+        start = min(max(start, 0), self.frame_count)
+        stop = min(max(stop, start), self.frame_count)
+        if stop <= start:
+            return []
+        block = self.header.block_align
+        try:
+            with open(self.path, "rb") as handle:
+                raw = _read_logical(handle, self.header, start * block, (stop - start) * block)
+        except OSError as exc:
+            raise WavError("cannot read %s: %s" % (self.path, exc)) from exc
+        return _decode_body(self.header, raw)
+
+
+class ShiftedSource:
+    """Wrap a source and subtract a per-channel offset from every sample (DC removal)."""
+
+    def __init__(self, source, offsets: Sequence[float]) -> None:
+        self.source = source
+        self.offsets = [float(value) for value in offsets]
+        self.path = source.path
+        self.extra_chunks = list(source.extra_chunks)
+
+    @property
+    def channels(self) -> int:
+        return self.source.channels
+
+    @property
+    def sample_rate(self) -> int:
+        return self.source.sample_rate
+
+    @property
+    def bits(self) -> int:
+        return self.source.bits
+
+    @property
+    def is_float(self) -> bool:
+        return self.source.is_float
+
+    @property
+    def frame_count(self) -> int:
+        return self.source.frame_count
+
+    def _shift(self, samples: Sequence[float]) -> List[float]:
+        channels = self.channels
+        offsets = self.offsets
+        return [value - offsets[index % channels] for index, value in enumerate(samples)]
+
+    def chunks(
+        self, start: int = 0, stop: Optional[int] = None, chunk_frames: int = DEFAULT_CHUNK_FRAMES
+    ) -> Iterator[List[float]]:
+        for chunk in self.source.chunks(start, stop, chunk_frames):
+            yield self._shift(chunk)
+
+    def read_frames(self, start: int, stop: int) -> List[float]:
+        return self._shift(self.source.read_frames(start, stop))
+
+
+def _parse_fmt(body: bytes, path: str) -> Tuple[int, int, int, int]:
+    """Return ``(format tag, channels, sample rate, bits)`` from a ``fmt `` chunk."""
+    if len(body) < 16:
+        raise WavError("%s: fmt chunk is too short" % path)
+    audio_format, channels, rate, _byte_rate, _block_align, bits = struct.unpack(
+        "<HHIIHH", body[:16]
+    )
+    if audio_format == FORMAT_EXTENSIBLE:
+        if len(body) < 40:
+            raise WavError("%s: extensible fmt chunk is too short" % path)
+        subformat = body[24:40]
+        if not subformat.endswith(_KSDATAFORMAT_TAIL):
+            raise WavError("%s: unknown extensible subformat" % path)
+        audio_format = int.from_bytes(subformat[:2], "little")
+    return audio_format, channels, rate, bits
 
 
 def _chunk(chunk_id: str, body: bytes) -> bytes:
@@ -446,3 +690,84 @@ def write_wav(path: str, wav: Wav, bits: Optional[int] = None) -> None:
             handle.write(b"RIFF" + struct.pack("<I", len(payload)) + payload)
     except OSError as exc:
         raise WavError("cannot write %s: %s" % (path, exc)) from exc
+
+
+def loops_in_chunks(chunks: Sequence[Tuple[str, bytes]]) -> List[SampleLoop]:
+    """Loop points from a chunk list (empty when there is no usable ``smpl`` chunk)."""
+    for chunk_id, body in chunks:
+        if chunk_id == SMPL_CHUNK_ID:
+            parsed = parse_smpl(body)
+            if parsed is not None:
+                return parsed[1]
+    return []
+
+
+def write_wav_stream(
+    path: str,
+    *,
+    sample_rate: int,
+    channels: int,
+    bits: int,
+    is_float: bool,
+    extra_chunks: Sequence[Tuple[str, bytes]],
+    frames_iter,
+    total_frames: int,
+    out_bits: Optional[int] = None,
+) -> None:
+    """Write a WAV while pulling frames from ``frames_iter``, never building the whole body.
+
+    ``frames_iter`` yields flat, interleaved sample lists, each a whole number of frames;
+    together they must hold exactly ``total_frames``.  The header (``fmt ``, ``fact`` and any
+    carried chunks) is small and written first with the final sizes already in it.
+    """
+    float_format = is_float and out_bits is None
+    target = out_bits if out_bits is not None else bits
+    if float_format:
+        if target not in FLOAT_BITS:
+            raise WavError("unsupported float output depth: %s" % target)
+    elif target not in SUPPORTED_BITS:
+        raise WavError("unsupported output bit depth: %s" % target)
+    if not 1 <= channels <= 0xFFFF:
+        raise WavError("unsupported channel count: %d" % channels)
+    width = target // 8
+    block_align = channels * width
+
+    fmt_body = struct.pack(
+        "<HHIIHH",
+        FORMAT_FLOAT if float_format else FORMAT_PCM,
+        channels,
+        sample_rate,
+        sample_rate * block_align,
+        block_align,
+        target,
+    )
+    header_chunks = [_chunk("fmt ", fmt_body)]
+    if float_format:
+        header_chunks.append(_chunk("fact", struct.pack("<I", total_frames)))
+    for chunk_id, chunk_body in extra_chunks:
+        if chunk_id in ("fmt ", "data", "fact"):
+            continue
+        header_chunks.append(_chunk(chunk_id, chunk_body))
+    header = b"".join(header_chunks)
+
+    data_bytes = total_frames * block_align
+    payload_size = 4 + len(header) + 8 + data_bytes + (data_bytes & 1)
+    encoder = _encode_float if float_format else _encode
+
+    written_frames = 0
+    try:
+        with open(str(path), "wb") as handle:
+            handle.write(b"RIFF" + struct.pack("<I", payload_size) + b"WAVE")
+            handle.write(header)
+            handle.write(b"data" + struct.pack("<I", data_bytes))
+            for chunk in frames_iter:
+                if len(chunk) % channels:
+                    raise WavError("sample count is not a multiple of the channel count")
+                written_frames += len(chunk) // channels
+                handle.write(encoder(chunk, width))
+            if data_bytes & 1:
+                handle.write(b"\x00")
+    except OSError as exc:
+        raise WavError("cannot write %s: %s" % (path, exc)) from exc
+    if written_frames != total_frames:
+        raise WavError("wrote %d frames but the header says %d" % (written_frames, total_frames))

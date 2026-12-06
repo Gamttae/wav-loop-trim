@@ -9,10 +9,12 @@ import pytest
 from wav_loop_trim.analysis import (
     amplitude_to_db,
     analyse,
+    analyse_file,
     classify_loop_jump,
     db_to_amplitude,
     mean_frame_step,
 )
+from wav_loop_trim.wavio import Wav, read_wav, write_wav
 
 from .conftest import (
     SR,
@@ -203,3 +205,58 @@ def test_midpoint_centers_stereo():
     centers = midpoint_centers(wav_of(interleave(left, right), channels=2))
     assert centers[0] == pytest.approx(0.05, abs=0.01)
     assert centers[1] == pytest.approx(-0.05, abs=0.01)
+
+
+# ------------------------------------------------------------------ streaming
+
+
+def _fields(analysis):
+    data = analysis.as_dict()
+    return data
+
+
+def test_analyse_file_matches_in_memory_for_pcm(wav_factory):
+    samples = (
+        silence_samples(300) + sine_samples(amp=0.4, seconds=0.05) + silence_samples(700, 0.01)
+    )
+    path = wav_factory(samples, name="pcm16.wav")
+    assert _fields(analyse_file(path)) == _fields(analyse(read_wav(path)))
+
+
+def test_analyse_file_matches_in_memory_for_float(wav_factory):
+    samples = silence_samples(200) + sine_samples(amp=0.3, seconds=0.04, sr=8000)
+    path = wav_factory(samples, name="f32.wav", sr=8000, bits=32)
+    # rewrite as float to exercise the float decoder in the stream path
+    write_wav(path, Wav(sample_rate=8000, channels=1, bits=32, samples=samples, is_float=True))
+    assert _fields(analyse_file(path)) == _fields(analyse(read_wav(path)))
+
+
+def test_analyse_file_matches_in_memory_for_stereo_24_bit(wav_factory):
+    left = silence_samples(120) + sine_samples(amp=0.3, seconds=0.03)
+    right = silence_samples(120) + sine_samples(amp=0.2, seconds=0.03, phase=0.4)
+    samples = interleave(left, right)
+    path = wav_factory(samples, name="st24.wav", channels=2, bits=24)
+    assert _fields(analyse_file(path)) == _fields(analyse(read_wav(path)))
+
+
+@pytest.mark.parametrize("chunk_frames", [1, 3, 7, 128, 100000])
+def test_analyse_file_is_independent_of_chunk_size(wav_factory, chunk_frames):
+    samples = silence_samples(64) + sine_samples(amp=0.5, seconds=0.01) + silence_samples(37)
+    path = wav_factory(samples, name="chunk.wav")
+    expected = _fields(analyse(read_wav(path)))
+    assert _fields(analyse_file(path, chunk_frames=chunk_frames)) == expected
+
+
+def test_analyse_file_handles_an_empty_file(wav_factory):
+    path = wav_factory([], name="empty.wav")
+    result = analyse_file(path)
+    assert result.frames == 0
+    assert result.silent is False
+    assert result.peak_dbfs == float("-inf")
+
+
+def test_analyse_file_reports_a_missing_file():
+    from wav_loop_trim.wavio import WavError
+
+    with pytest.raises(WavError, match="cannot read"):
+        analyse_file("/nonexistent/nope.wav")

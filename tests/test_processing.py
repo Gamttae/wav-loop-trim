@@ -11,8 +11,10 @@ from wav_loop_trim.processing import (
     dominant_channel,
     find_loop_points,
     remove_dc,
+    trim_file,
     trim_silence,
 )
+from wav_loop_trim.wavio import FileSource, Wav, parse_cue, read_wav, write_wav
 
 from .conftest import (
     SR,
@@ -251,3 +253,149 @@ def test_loop_points_mean_step_guard():
     candidates = find_loop_points(wav_of([0.0] * 5000), top=2)
     assert candidates
     assert mean_frame_step(wav_of([0.0] * 5000)) == 0.0
+
+
+# ------------------------------------------------------------------ streaming
+
+
+def _same_bytes(path_a, path_b):
+    with open(path_a, "rb") as first, open(path_b, "rb") as second:
+        return first.read() == second.read()
+
+
+def test_trim_file_matches_the_in_memory_pipeline(tmp_path):
+    samples = silence_samples(1200) + sine_samples(amp=0.4, seconds=0.05) + silence_samples(2400)
+    source = str(tmp_path / "source.wav")
+    write_wav(source, wav_of(samples, bits=16))
+
+    # The in-memory pipeline sees the same quantised samples the streaming one reads.
+    wav = read_wav(source)
+    expected = remove_dc(wav)
+    expected, info = trim_silence(expected, -60.0)
+    expected = crossfade_loop(expected, 10.0, "equal-power")
+    target_old = str(tmp_path / "old.wav")
+    write_wav(target_old, expected)
+
+    target_new = str(tmp_path / "new.wav")
+    new_info = trim_file(
+        FileSource(source),
+        target_new,
+        threshold_db=-60.0,
+        remove_dc=True,
+        crossfade_ms=10.0,
+    )
+    assert _same_bytes(target_old, target_new)
+    assert new_info.as_dict() == info.as_dict()
+
+
+@pytest.mark.parametrize("bits,is_float", [(16, False), (24, False), (32, True), (64, True)])
+def test_trim_file_keeps_the_sample_format(tmp_path, bits, is_float):
+    samples = silence_samples(200) + sine_samples(amp=0.3, seconds=0.03) + silence_samples(400)
+    wav = Wav(sample_rate=SR, channels=1, bits=bits, samples=samples, is_float=is_float)
+    source = str(tmp_path / "source.wav")
+    write_wav(source, wav)
+    target = str(tmp_path / "out.wav")
+    trim_file(FileSource(source), target, trim=True)
+    loaded = read_wav(target)
+    assert loaded.bits == bits
+    assert loaded.is_float is is_float
+
+
+def test_trim_file_without_trim_copies_every_frame(tmp_path):
+    samples = silence_samples(500) + sine_samples(amp=0.2, seconds=0.02) + silence_samples(700)
+    wav = wav_of(samples)
+    source = str(tmp_path / "source.wav")
+    write_wav(source, wav)
+    target = str(tmp_path / "out.wav")
+    info = trim_file(FileSource(source), target, trim=False)
+    assert info.start_sample == 0
+    assert info.end_sample == len(samples)
+    assert read_wav(target).frame_count == len(samples)
+
+
+def test_trim_file_keeps_smpl_and_cue_when_streaming(tmp_path):
+    from wav_loop_trim.wavio import SampleLoop, build_cue, build_smpl
+
+    samples = silence_samples(480) + sine_samples(amp=0.3, seconds=0.05) + silence_samples(480)
+    smpl = build_smpl([0, 0, 0, 60, 0, 0, 0, 0, 0], [SampleLoop(0, 0, 1000, 4000, 0, 0)], b"")
+    cue = build_cue([[0, 1000, b"data", 0, 0, 1000]])
+    wav = Wav(
+        sample_rate=SR,
+        channels=1,
+        bits=16,
+        samples=samples,
+        extra_chunks=[("smpl", smpl), ("cue ", cue)],
+    )
+    source = str(tmp_path / "source.wav")
+    write_wav(source, wav)
+    target = str(tmp_path / "out.wav")
+    info = trim_file(FileSource(source), target, trim=True)
+    loaded = read_wav(target)
+    assert info.start_sample > 0
+    (loop,) = loaded.loops()
+    assert loop.start == 1000 - info.start_sample
+    cue_points, _tail = parse_cue(
+        next(body for chunk_id, body in loaded.extra_chunks if chunk_id == "cue ")
+    )
+    assert cue_points[0][1] == 1000 - info.start_sample
+
+
+def test_trim_file_rejects_a_crossfade_that_does_not_fit(tmp_path):
+    wav = wav_of(sine_samples(seconds=0.01))
+    source = str(tmp_path / "tiny.wav")
+    write_wav(source, wav)
+    with pytest.raises(ValueError, match="does not fit"):
+        trim_file(FileSource(source), str(tmp_path / "o.wav"), crossfade_ms=100.0)
+
+
+def test_trim_file_rejects_an_unknown_crossfade_shape(tmp_path):
+    wav = wav_of(sine_samples(seconds=0.1))
+    source = str(tmp_path / "in.wav")
+    write_wav(source, wav)
+    with pytest.raises(ValueError, match="unknown crossfade shape"):
+        trim_file(FileSource(source), str(tmp_path / "o.wav"), crossfade_ms=5.0, shape="cosine")
+
+
+def test_analyse_file_peak_memory_does_not_follow_file_size(tmp_path):
+    import tracemalloc
+
+    from wav_loop_trim.analysis import analyse_file
+    from wav_loop_trim.wavio import write_wav_stream
+
+    source = str(tmp_path / "big.wav")
+    frames = 80_000
+
+    def blocks():
+        block = []
+        for index in range(frames):
+            block.append(0.01 if index % 2 else -0.01)
+            if len(block) >= 4096:
+                yield block
+                block = []
+        if block:
+            yield block
+
+    write_wav_stream(
+        source,
+        sample_rate=SR,
+        channels=1,
+        bits=16,
+        is_float=False,
+        extra_chunks=[],
+        frames_iter=blocks(),
+        total_frames=frames,
+    )
+
+    tracemalloc.start()
+    analysis = analyse_file(source, chunk_frames=2048)
+    _current, stream_peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert analysis.frames == frames
+
+    tracemalloc.start()
+    read_wav(source)
+    _current, load_peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert stream_peak < load_peak / 2
+    assert stream_peak < 8 * 1024 * 1024

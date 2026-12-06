@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from .wavio import Wav
+from .wavio import DEFAULT_CHUNK_FRAMES, FileSource, Wav, WavSource, loops_in_chunks
 
 SILENCE_FLOOR = 1e-9
 
@@ -136,44 +136,178 @@ def _mean(values: List[float]) -> float:
     return sum(values) / len(values)
 
 
-def analyse(wav: Wav, threshold_db: float = -60.0) -> Analysis:
-    """Measure everything the report shows for one file."""
-    channels = wav.channels
-    frames = wav.frame_count
-    samples = wav.samples
+@dataclass
+class Scan:
+    """Result of the streaming pass over one file's samples.
 
-    dc_offset = [_mean(samples[channel::channels]) for channel in range(channels)]
+    Only per-channel aggregates and the two edge frames are kept, so the size of this object
+    does not grow with the length of the file.
+    """
+
+    frames: int
+    channels: int
+    sample_rate: int
+    bits: int
+    is_float: bool
+    dc_offset: List[float]
+    min_values: List[float]
+    max_values: List[float]
+    peak: float
+    rms: float
+    mean_step: float
+    first_frame: List[float]
+    last_frame: List[float]
+    energy: List[float]
+    threshold_db: float
+    leading_silence: int
+    trailing_silence: int
+    first_active: Optional[int]
+    last_active: Optional[int]
+
+    @property
+    def silent(self) -> bool:
+        return self.frames > 0 and self.first_active is None
+
+    @property
+    def centers(self) -> List[float]:
+        """Midpoint ``(min + max) / 2`` per channel, used for silence measurement."""
+        if self.frames == 0:
+            return [0.0] * max(self.channels, 1)
+        return [(low + high) / 2.0 for low, high in zip(self.min_values, self.max_values)]
+
+    @property
+    def dominant_channel(self) -> int:
+        best = 0
+        for channel, value in enumerate(self.energy):
+            if value > self.energy[best]:
+                best = channel
+        return best
+
+
+def scan_source(
+    source, threshold_db: float = -60.0, chunk_frames: int = DEFAULT_CHUNK_FRAMES
+) -> Scan:
+    """Stream the samples twice and keep only aggregates.
+
+    Pass one collects per-channel sums, min/max, energy, peak, RMS and the mean frame step;
+    pass two repeats the level check against the midpoint centres derived from that min/max,
+    which is what makes DC-offset silence count as silence.  Nothing proportional to the file
+    length is retained.
+    """
+    channels = source.channels
+    frames = source.frame_count
+    sums = [0.0] * channels
+    # Neumaier compensation: ``sum()`` of a float list uses the same trick, so the DC means
+    # here match the ones an in-memory analysis produces to the last ulp.
+    corrections = [0.0] * channels
+    energy = [0.0] * channels
+    lows = [float("inf")] * channels
+    highs = [float("-inf")] * channels
+    peak = 0.0
+    sum_squares = 0.0
+    step_total = 0.0
+    previous: Optional[List[float]] = None
+    first_frame: List[float] = []
+    last_frame: List[float] = []
+    seen = 0
+
+    for chunk in source.chunks(chunk_frames=chunk_frames):
+        for offset in range(0, len(chunk), channels):
+            frame = chunk[offset : offset + channels]
+            if seen == 0:
+                first_frame = list(frame)
+            for channel in range(channels):
+                value = frame[channel]
+                total = sums[channel] + value
+                if abs(sums[channel]) >= abs(value):
+                    corrections[channel] += (sums[channel] - total) + value
+                else:
+                    corrections[channel] += (value - total) + sums[channel]
+                sums[channel] = total
+                energy[channel] += value * value
+                if value < lows[channel]:
+                    lows[channel] = value
+                if value > highs[channel]:
+                    highs[channel] = value
+                magnitude = value if value >= 0 else -value
+                if magnitude > peak:
+                    peak = magnitude
+                sum_squares += value * value
+            if previous is not None:
+                step = 0.0
+                for channel in range(channels):
+                    difference = frame[channel] - previous[channel]
+                    if difference < 0:
+                        difference = -difference
+                    if difference > step:
+                        step = difference
+                step_total += step
+            previous = list(frame)
+            last_frame = previous
+            seen += 1
+
+    centers = (
+        [0.0] * max(channels, 1)
+        if frames == 0
+        else [(low + high) / 2.0 for low, high in zip(lows, highs)]
+    )
+    threshold = db_to_amplitude(threshold_db)
+    first_active: Optional[int] = None
+    last_active: Optional[int] = None
+    index = 0
+    for chunk in source.chunks(chunk_frames=chunk_frames):
+        for offset in range(0, len(chunk), channels):
+            level = 0.0
+            for channel in range(channels):
+                value = chunk[offset + channel] - centers[channel]
+                magnitude = value if value >= 0 else -value
+                if magnitude > level:
+                    level = magnitude
+            if level > threshold:
+                if first_active is None:
+                    first_active = index
+                last_active = index
+            index += 1
+
+    total_samples = frames * channels
+    return Scan(
+        frames=frames,
+        channels=channels,
+        sample_rate=source.sample_rate,
+        bits=source.bits,
+        is_float=source.is_float,
+        dc_offset=[
+            (total + correction) / frames if frames else 0.0
+            for total, correction in zip(sums, corrections)
+        ],
+        min_values=[value for value in lows],
+        max_values=[value for value in highs],
+        peak=peak,
+        rms=math.sqrt(sum_squares / total_samples) if total_samples else 0.0,
+        mean_step=step_total / (frames - 1) if frames >= 2 else 0.0,
+        first_frame=first_frame,
+        last_frame=last_frame,
+        energy=energy,
+        threshold_db=threshold_db,
+        leading_silence=first_active if first_active is not None else frames,
+        trailing_silence=0 if first_active is None else frames - 1 - last_active,
+        first_active=first_active,
+        last_active=last_active,
+    )
+
+
+def analysis_from_scan(scan: Scan, source) -> Analysis:
+    """Build the report object from a scan; same numbers as the old whole-file analysis."""
+    frames = scan.frames
+    channels = scan.channels
+    dc_offset = list(scan.dc_offset)
     dc_max_abs = max((abs(value) for value in dc_offset), default=0.0)
 
-    peak = 0.0
-    for value in samples:
-        magnitude = value if value >= 0 else -value
-        if magnitude > peak:
-            peak = magnitude
-    rms = _rms(samples)
-
-    threshold = db_to_amplitude(threshold_db)
-    centers = midpoint_centers(wav)
-    leading = 0
-    while leading < frames and _centered_level(wav, leading, centers) <= threshold:
-        leading += 1
-    trailing = 0
-    while (
-        trailing < frames - leading
-        and _centered_level(wav, frames - 1 - trailing, centers) <= threshold
-    ):
-        trailing += 1
-    silent = frames > 0 and leading == frames
-
     if frames >= 2:
-        first = wav.frame(0)
-        last = wav.frame(frames - 1)
-        jump = max(abs(a - b) for a, b in zip(last, first))
-        mean_step = mean_frame_step(wav)
-        ratio = jump / mean_step if mean_step > SILENCE_FLOOR else 0.0
+        jump = max(abs(a - b) for a, b in zip(scan.last_frame, scan.first_frame))
+        ratio = jump / scan.mean_step if scan.mean_step > SILENCE_FLOOR else 0.0
     else:
         jump = 0.0
-        mean_step = 0.0
         ratio = 0.0
 
     warnings: List[str] = []
@@ -182,32 +316,55 @@ def analyse(wav: Wav, threshold_db: float = -60.0) -> Analysis:
             "DC offset is %.4f (%.1f dBFS); remove it with --remove-dc"
             % (dc_max_abs, amplitude_to_db(dc_max_abs))
         )
-    if silent:
+    if scan.silent:
         warnings.append("file is entirely below the silence threshold")
-    verdict = classify_loop_jump(jump, ratio)
 
     return Analysis(
-        sample_rate=wav.sample_rate,
+        sample_rate=scan.sample_rate,
         channels=channels,
-        bits=wav.bits,
-        is_float=wav.is_float,
+        bits=scan.bits,
+        is_float=scan.is_float,
         frames=frames,
-        duration_s=wav.duration,
-        peak_dbfs=amplitude_to_db(peak),
-        rms_dbfs=amplitude_to_db(rms),
+        duration_s=frames / scan.sample_rate if scan.sample_rate else 0.0,
+        peak_dbfs=amplitude_to_db(scan.peak),
+        rms_dbfs=amplitude_to_db(scan.rms),
         dc_offset=dc_offset,
         dc_max_abs=dc_max_abs,
-        leading_silence_samples=leading,
-        trailing_silence_samples=trailing,
-        leading_silence_ms=leading / wav.sample_rate * 1000.0 if wav.sample_rate else 0.0,
-        trailing_silence_ms=trailing / wav.sample_rate * 1000.0 if wav.sample_rate else 0.0,
-        threshold_db=threshold_db,
+        leading_silence_samples=scan.leading_silence,
+        trailing_silence_samples=scan.trailing_silence,
+        leading_silence_ms=(
+            scan.leading_silence / scan.sample_rate * 1000.0 if scan.sample_rate else 0.0
+        ),
+        trailing_silence_ms=(
+            scan.trailing_silence / scan.sample_rate * 1000.0 if scan.sample_rate else 0.0
+        ),
+        threshold_db=scan.threshold_db,
         loop_jump=jump,
         loop_jump_dbfs=amplitude_to_db(jump),
-        loop_jump_ratio_of_peak=jump / peak if peak > 0.0 else 0.0,
+        loop_jump_ratio_of_peak=jump / scan.peak if scan.peak > 0.0 else 0.0,
         step_ratio=ratio,
-        loop_verdict=verdict,
-        silent=silent,
-        smpl_loops=[loop.as_dict() for loop in wav.loops()],
+        loop_verdict=classify_loop_jump(jump, ratio),
+        silent=scan.silent,
+        smpl_loops=[loop.as_dict() for loop in loops_in_chunks(source.extra_chunks)],
         warnings=warnings,
     )
+
+
+def analyse_source(
+    source, threshold_db: float = -60.0, chunk_frames: int = DEFAULT_CHUNK_FRAMES
+) -> Analysis:
+    return analysis_from_scan(scan_source(source, threshold_db, chunk_frames), source)
+
+
+def analyse(
+    wav: Wav, threshold_db: float = -60.0, chunk_frames: int = DEFAULT_CHUNK_FRAMES
+) -> Analysis:
+    """Measure everything the report shows for one in-memory file."""
+    return analyse_source(WavSource(wav), threshold_db, chunk_frames)
+
+
+def analyse_file(
+    path: str, threshold_db: float = -60.0, chunk_frames: int = DEFAULT_CHUNK_FRAMES
+) -> Analysis:
+    """Measure a file from disk without loading its sample body into memory."""
+    return analyse_source(FileSource(path), threshold_db, chunk_frames)

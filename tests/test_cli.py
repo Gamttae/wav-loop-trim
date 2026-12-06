@@ -205,3 +205,34 @@ def test_trim_without_processing_flags_copies(wav_factory, tmp_path, capsys):
     target = str(tmp_path / "copy.out.wav")
     assert main(["trim", source, "--out", target]) == EXIT_OK
     assert read_wav(target).frame_count == read_wav(source).frame_count
+
+
+# ------------------------------------------------------------------ streaming
+
+
+def test_inspect_streams_a_file_larger_than_one_chunk(wav_factory, capsys):
+    samples = silence_samples(1000) + sine_samples(amp=0.4, seconds=1.5) + silence_samples(500)
+    path = wav_factory(samples, name="long.wav")
+    assert main(["inspect", path, "--json"]) == EXIT_OK
+    payload = json.loads(capsys.readouterr().out)["files"][0]
+    assert payload["frames"] == len(samples)
+    assert payload["leading_silence_samples"] >= 1000
+
+
+def test_trim_streams_a_file_larger_than_one_chunk(wav_factory, tmp_path, capsys):
+    samples = silence_samples(1000) + sine_samples(amp=0.4, seconds=1.5) + silence_samples(500)
+    source = wav_factory(samples, name="long.wav")
+    target = str(tmp_path / "out.wav")
+    assert main(["trim", source, "--out", target, "--trim-silence", "--json"]) == EXIT_OK
+    payload = json.loads(capsys.readouterr().out)["files"][0]
+    loaded = read_wav(target)
+    assert loaded.frame_count == payload["after"]["frames"]
+    assert loaded.frame_count < len(samples)
+
+
+def test_trim_reports_the_written_bit_depth(wav_factory, tmp_path, capsys):
+    source = wav_factory(periodic_sine(cycles=8), name="src24.wav", bits=24)
+    target = str(tmp_path / "out.wav")
+    assert main(["trim", source, "--out", target, "--out-bits", "16"]) == EXIT_OK
+    assert read_wav(target).bits == 16
+    assert "16-bit PCM" in capsys.readouterr().out

@@ -9,15 +9,8 @@ import sys
 from typing import Dict, List, Optional, Sequence
 
 from . import __version__
-from .analysis import analyse
-from .processing import (
-    TrimInfo,
-    crossfade_loop,
-    dc_offsets,
-    find_loop_points,
-    remove_dc,
-    trim_silence,
-)
+from .analysis import analyse_file
+from .processing import find_loop_points, trim_file
 from .report import (
     format_inspect,
     format_inspect_batch,
@@ -25,7 +18,7 @@ from .report import (
     format_loop_points_batch,
     format_trim,
 )
-from .wavio import SUPPORTED_BITS, WavError, read_wav, write_wav
+from .wavio import SUPPORTED_BITS, FileSource, WavError, read_wav
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -114,7 +107,7 @@ def _cmd_inspect(args) -> int:
 
     results = []
     for path in files:
-        results.append((path, analyse(read_wav(path), args.threshold_db)))
+        results.append((path, analyse_file(path, args.threshold_db)))
 
     if args.json:
         payload = {"files": [dict(analysis.as_dict(), path=path) for path, analysis in results]}
@@ -149,24 +142,23 @@ def _cmd_trim(args) -> int:
         target_directory = os.path.dirname(os.path.abspath(target))
         os.makedirs(target_directory, exist_ok=True)
 
-        wav = read_wav(source)
-        before = analyse(wav, args.threshold_db)
+        file_source = FileSource(source)
+        before = analyse_file(source, args.threshold_db)
         dc_for_report = list(before.dc_offset)
-        work = wav
-        dc_after_removal = list(before.dc_offset)
-        if args.remove_dc:
-            work = remove_dc(work)
-            dc_after_removal = dc_offsets(work)
 
-        info = TrimInfo(0, work.frame_count, 0, 0, 0, 0, args.threshold_db)
-        if args.trim_silence:
-            work, info = trim_silence(work, args.threshold_db)
-
-        if args.crossfade_ms > 0:
-            work = crossfade_loop(work, args.crossfade_ms, args.crossfade_shape)
-
-        write_wav(target, work, args.out_bits)
-        after = analyse(work, args.threshold_db)
+        trim_info = trim_file(
+            file_source,
+            target,
+            threshold_db=args.threshold_db,
+            remove_dc=args.remove_dc,
+            crossfade_ms=args.crossfade_ms,
+            shape=args.crossfade_shape,
+            out_bits=args.out_bits,
+            trim=args.trim_silence,
+        )
+        info = trim_info
+        after = analyse_file(target, args.threshold_db)
+        dc_after_removal = after.dc_offset if args.remove_dc else list(before.dc_offset)
         blocks.append(
             format_trim(
                 source,

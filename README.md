@@ -4,7 +4,8 @@ A zero-dependency CLI for game audio and sound design: inspect a WAV, find out *
 clicks**, and write a click-free seamless loop. Standard library only (`struct`, `math`),
 Python 3.9+, 8/16/24/32-bit PCM and 32/64-bit IEEE float, mono to multichannel. `smpl` loop
 points and `cue ` sample positions are carried through a rewrite and re-timed to match the
-trimmed audio.
+trimmed audio. `inspect` and `trim` read the file in chunks, so a long stem does not have to
+fit in memory.
 
 A loop clicks for one of three reasons: silence padding at the edges, a DC offset, or a seam
 that jumps between the last and first sample. This tool measures all three and fixes them.
@@ -27,7 +28,7 @@ demo.wav -> demo.loop.wav
   format     16-bit PCM, 1 ch, 48000 Hz
   length     0.229 s (11002 frames)
   removed    leading 100.0 ms (4801 frames), trailing 0.0 ms (0 frames) at -60.0 dBFS
-  dc         ch0 +0.020802 -> +0.000000
+  dc         ch0 +0.020802 -> -0.000803
   crossfade  20.0 ms equal-power
   loop seam  jump 0.0178 (-35.0 dBFS)  OK
 
@@ -104,7 +105,21 @@ same size in a smooth pad is.
 | `--out` | output file; for a directory input, the output directory (required) |
 
 `trim` writes `<name>.trimmed.wav` next to the source when `--out` is omitted. Processing order
-is DC removal → silence trim → crossfade.
+is DC removal → silence trim → crossfade. The `format` line describes the file actually
+written, so `--out-bits 16` on a 24-bit source reports 16-bit.
+
+#### Large files
+
+`inspect` and `trim` stream the audio in 65,536-frame chunks (256 KiB at 16-bit stereo). They
+take two or three passes over the file — DC and levels first, then the silence edges against
+the midpoint centres, then the copy — but hold only one chunk plus the edge windows, so peak
+memory does not grow with the length of the file. `trim` writes the output while reading the
+input (header sizes are known up front), and `smpl`/`cue ` re-timing, float depth and
+crossfade all happen in that same chunked pass. `inspect` gives exactly the same numbers as
+an in-memory analysis, down to the reported DC mean.
+
+`loop-points` is the exception: it still reads the whole file, because its candidate search
+compares frames from the start and the end of the file repeatedly.
 
 #### Float files and `smpl` loop points
 
@@ -192,8 +207,11 @@ crossfade longer than the file).
 - **Integer PCM and 32/64-bit float only.** 8/16/24/32-bit PCM and 32/64-bit IEEE float are
   read and written; A-law/µ-law, ADPCM, RF64, W64 and other float widths are rejected with an
   error rather than mis-read.
-- **The whole file is loaded into memory** as Python floats. Fine for SFX and short loops;
-  a 10-minute stereo file needs roughly 10× its size in RAM.
+- **Streaming has two full passes.** `inspect` and `trim` do not load the whole file, but they
+do read it start to finish twice (three times for `trim --remove-dc`). That trades disk reads
+for memory; on a network share, a local copy is faster.
+- **`loop-points` still loads the file.** Its search compares start and end frames repeatedly,
+  so it keeps the decoded samples (`read_wav`) and is not meant for hour-long material.
 - **Chunks survive, their meaning does not always.** `smpl` loop points and `cue ` sample
   positions are shifted and clamped as described above, but `LIST`/`INFO`/`bext` text is
   copied verbatim, so a free-text marker (or a broadcast timestamp) written by another tool
@@ -214,7 +232,7 @@ crossfade longer than the file).
 ## Development
 
 ```bash
-python -m pytest        # 146 tests
+python -m pytest        # 178 tests
 ruff check .            # clean
 ```
 
