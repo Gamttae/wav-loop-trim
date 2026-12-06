@@ -174,6 +174,8 @@ def test_help_lists_subcommands(capsys):
 
 
 def test_module_entrypoint_version():
+    from wav_loop_trim import __version__
+
     proc = subprocess.run(
         [sys.executable, "-m", "wav_loop_trim", "--version"],
         cwd=ROOT,
@@ -182,7 +184,7 @@ def test_module_entrypoint_version():
         check=False,
     )
     assert proc.returncode == 0
-    assert "wav-loop-trim 0.1.1" in proc.stdout
+    assert "wav-loop-trim %s" % __version__ in proc.stdout
 
 
 def test_module_entrypoint_inspect(wav_factory):

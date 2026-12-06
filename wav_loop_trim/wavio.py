@@ -1,10 +1,11 @@
-"""PCM and 32-bit IEEE float WAV reading/writing with the standard library only.
+"""PCM and IEEE float WAV reading/writing with the standard library only.
 
 Samples are kept as interleaved floats in ``[-1.0, 1.0)`` for integer PCM and as the raw
 sample value for IEEE float files; the original format is kept on the :class:`Wav` so the
 file can be written back the same way.  Chunks other than ``fmt ``/``data`` (``smpl`` loop
-points, ``cue ``, ``LIST`` metadata) are carried through a rewrite, and ``smpl`` loop points
-are shifted when the audio is trimmed or crossfaded.
+points, ``cue `` points, ``LIST`` metadata) are carried through a rewrite, and both ``smpl``
+loop points and ``cue `` sample positions are shifted when the audio is trimmed or
+crossfaded.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Sequence, Tuple
 
 SUPPORTED_BITS = (8, 16, 24, 32)
-FLOAT_BITS = 32
+FLOAT_BITS = (32, 64)
 FORMAT_PCM = 1
 FORMAT_FLOAT = 3
 FORMAT_EXTENSIBLE = 0xFFFE
@@ -23,6 +24,8 @@ _KSDATAFORMAT_TAIL = b"\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 _SMPL_HEADER = struct.Struct("<9I")
 _SMPL_LOOP = struct.Struct("<6I")
 SMPL_CHUNK_ID = "smpl"
+_CUE_POINT = struct.Struct("<II4sIII")
+CUE_CHUNK_ID = "cue "
 
 
 class WavError(Exception):
@@ -126,9 +129,10 @@ def _decode(raw: bytes, width: int) -> List[float]:
     return [value / 2147483648.0 for value in struct.unpack("<%di" % count, raw[: count * 4])]
 
 
-def _decode_float(raw: bytes) -> List[float]:
-    count = len(raw) // 4
-    return list(struct.unpack("<%df" % count, raw[: count * 4]))
+def _decode_float(raw: bytes, width: int = 4) -> List[float]:
+    count = len(raw) // width
+    code = "d" if width == 8 else "f"
+    return list(struct.unpack("<%d%s" % (count, code), raw[: count * width]))
 
 
 def _clip_int(value: float, low: int, high: int) -> int:
@@ -158,8 +162,9 @@ def _encode(samples: Sequence[float], width: int) -> bytes:
     return struct.pack("<%di" % len(ints), *ints)
 
 
-def _encode_float(samples: Sequence[float]) -> bytes:
-    return struct.pack("<%df" % len(samples), *samples)
+def _encode_float(samples: Sequence[float], width: int = 4) -> bytes:
+    code = "d" if width == 8 else "f"
+    return struct.pack("<%d%s" % (len(samples), code), *samples)
 
 
 def parse_smpl(data: bytes) -> Optional[Tuple[List[int], List[SampleLoop], bytes]]:
@@ -226,18 +231,80 @@ def shift_smpl_chunk(data: bytes, offset: int, new_frames: int) -> Optional[byte
     return build_smpl(header, kept, sampler_data)
 
 
+def parse_cue(data: bytes) -> Optional[Tuple[List[List[int]], bytes]]:
+    """Split a ``cue `` chunk into ``(cue points, trailing bytes)``."""
+    if len(data) < 4:
+        return None
+    count = int.from_bytes(data[:4], "little")
+    end = 4 + count * _CUE_POINT.size
+    if end > len(data):
+        return None
+    points: List[List[int]] = []
+    for index in range(count):
+        offset = 4 + index * _CUE_POINT.size
+        name, position, chunk_id, chunk_start, block_start, sample_offset = _CUE_POINT.unpack(
+            data[offset : offset + _CUE_POINT.size]
+        )
+        points.append([name, position, chunk_id, chunk_start, block_start, sample_offset])
+    return points, data[end:]
+
+
+def build_cue(points: List[List[int]], tail: bytes = b"") -> bytes:
+    """Rebuild a ``cue `` chunk, with the point count taken from the list."""
+    out = bytearray(struct.pack("<I", len(points)))
+    for point in points:
+        out += _CUE_POINT.pack(*point)
+    out += tail
+    return bytes(out)
+
+
+def shift_cue_chunk(data: bytes, offset: int, new_frames: int) -> bytes:
+    """Move every cue point's ``dwPosition``/``dwSampleOffset`` by ``-offset`` frames.
+
+    A position that ends up outside the kept samples is clamped to the first or last kept
+    sample, so the cue count never changes.  ``fccChunk``, ``dwChunkStart`` and
+    ``dwBlockStart`` are file-read fields and stay as they were, like the rest of the chunk's
+    trailing bytes.
+    """
+    parsed = parse_cue(data)
+    if parsed is None:
+        return data
+    points, tail = parsed
+    last = max(new_frames - 1, 0)
+    moved: List[List[int]] = []
+    for point in points:
+        name, position, chunk_id, chunk_start, block_start, sample_offset = point
+        moved.append(
+            [
+                name,
+                min(max(position - offset, 0), last),
+                chunk_id,
+                chunk_start,
+                block_start,
+                min(max(sample_offset - offset, 0), last),
+            ]
+        )
+    return build_cue(moved, tail)
+
+
 def shift_chunks(
     chunks: List[Tuple[str, bytes]], offset: int, new_frames: int
 ) -> List[Tuple[str, bytes]]:
-    """Apply :func:`shift_smpl_chunk` to every ``smpl`` chunk in a chunk list."""
+    """Re-time the ``smpl`` and ``cue `` chunks in a chunk list after an edit.
+
+    ``smpl`` loop points are shifted, clamped, and dropped when they fall outside the kept
+    audio; ``cue `` points are shifted and clamped (see :func:`shift_cue_chunk`).
+    """
     out: List[Tuple[str, bytes]] = []
     for chunk_id, body in chunks:
-        if chunk_id != SMPL_CHUNK_ID:
+        if chunk_id == SMPL_CHUNK_ID:
+            shifted = shift_smpl_chunk(body, offset, new_frames)
+            if shifted is not None:
+                out.append((chunk_id, shifted))
+        elif chunk_id == CUE_CHUNK_ID:
+            out.append((chunk_id, shift_cue_chunk(body, offset, new_frames)))
+        else:
             out.append((chunk_id, body))
-            continue
-        shifted = shift_smpl_chunk(body, offset, new_frames)
-        if shifted is not None:
-            out.append((chunk_id, shifted))
     return out
 
 
@@ -276,7 +343,7 @@ def _parse_fmt(body: bytes, path: str) -> Tuple[int, int, int, int]:
 
 
 def read_wav(path: str) -> Wav:
-    """Read a PCM (8/16/24/32-bit) or 32-bit IEEE float WAV, any channel count."""
+    """Read a PCM (8/16/24/32-bit) or IEEE float (32/64-bit) WAV, any channel count."""
     try:
         with open(str(path), "rb") as handle:
             raw = handle.read()
@@ -290,26 +357,28 @@ def read_wav(path: str) -> Wav:
     audio_format, channels, rate, bits = _parse_fmt(fmt_body, path)
 
     if audio_format == FORMAT_FLOAT:
-        if bits != FLOAT_BITS:
+        if bits not in FLOAT_BITS:
             raise WavError(
-                "%s: %d-bit IEEE float is not supported; only 32-bit float and integer PCM"
-                % (path, bits)
+                "%s: %d-bit IEEE float is not supported; only 32-bit and 64-bit float and "
+                "integer PCM" % (path, bits)
             )
-        width = 4
+        width = bits // 8
     elif audio_format == FORMAT_PCM:
         if bits not in (8, 16, 24, 32):
             raise WavError("%s: unsupported sample width %d bits" % (path, bits))
         width = bits // 8
     else:
         raise WavError(
-            "%s: unsupported WAV format tag %d; only PCM (1) and 32-bit IEEE float (3) are "
+            "%s: unsupported WAV format tag %d; only PCM (1) and IEEE float (3) are "
             "supported (compressed WAVs are not)" % (path, audio_format)
         )
     if channels < 1 or rate < 1:
         raise WavError("%s: invalid header (channels=%d, rate=%d)" % (path, channels, rate))
 
     data = b"".join(body for chunk_id, body in chunks if chunk_id == "data")
-    samples = _decode_float(data) if audio_format == FORMAT_FLOAT else _decode(data, width)
+    samples = (
+        _decode_float(data, width) if audio_format == FORMAT_FLOAT else _decode(data, width)
+    )
     usable = (len(samples) // channels) * channels
     extra = [(chunk_id, body) for chunk_id, body in chunks if chunk_id not in ("fmt ", "data")]
     return Wav(
@@ -330,15 +399,16 @@ def _chunk(chunk_id: str, body: bytes) -> bytes:
 def write_wav(path: str, wav: Wav, bits: Optional[int] = None) -> None:
     """Write ``wav`` as a RIFF/WAVE file, keeping extra chunks.
 
-    The format follows the source: an IEEE float file stays 32-bit float unless ``bits`` is
-    given, in which case the samples are converted to integer PCM at that depth.
+    The format follows the source: an IEEE float file stays float at its own depth (32 or
+    64 bit) unless ``bits`` is given, in which case the samples are converted to integer PCM
+    at that depth.
     """
     float_format = wav.is_float and bits is None
     target = bits if bits is not None else wav.bits
     if float_format:
-        if target != FLOAT_BITS:  # pragma: no cover - float files are always 32-bit here
+        if target not in FLOAT_BITS:
             raise WavError("unsupported float output depth: %s" % target)
-        width = 4
+        width = target // 8
     else:
         if target not in SUPPORTED_BITS:
             raise WavError("unsupported output bit depth: %s" % target)
@@ -358,7 +428,8 @@ def write_wav(path: str, wav: Wav, bits: Optional[int] = None) -> None:
         block_align,
         target,
     )
-    body = _encode_float(wav.samples) if float_format else _encode(wav.samples, width)
+    encoder = _encode_float if float_format else _encode
+    body = encoder(wav.samples, width)
 
     chunks = [_chunk("fmt ", fmt_body)]
     if float_format:
