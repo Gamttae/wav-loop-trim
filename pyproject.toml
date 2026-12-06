@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wav-loop-trim"
+version = "0.1.0"
+description = "Zero-dependency WAV tool for game audio: measure loop seams, strip silence, remove DC and build click-free seamless loops"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Gamttae" }]
+keywords = ["wav", "audio", "loop", "game-audio", "crossfade", "sound-design", "cli"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "License :: OSI Approved :: MIT License",
+    "Environment :: Console",
+    "Topic :: Multimedia :: Sound/Audio :: Analysis",
+    "Topic :: Multimedia :: Sound/Audio :: Editing",
+]
+
+[project.scripts]
+wav-loop-trim = "wav_loop_trim.cli:cli"
+
+[tool.setuptools]
+packages = ["wav_loop_trim"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+# UP031/UP045 are deliberately off: %-formatting keeps the report tables readable
+# and Optional[...] keeps the annotations honest on Python 3.9.
+ignore = ["UP006", "UP007", "UP035", "UP031", "UP045"]
