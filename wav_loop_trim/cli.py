@@ -36,7 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="wav-loop-trim",
         description="Inspect and turn WAV files into click-free seamless loops. "
-        "Standard library only; 8/16/24/32-bit PCM, mono to multichannel.",
+        "Standard library only; 8/16/24/32-bit PCM and 32-bit float, mono to multichannel.",
     )
     parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
     subparsers = parser.add_subparsers(dest="command")

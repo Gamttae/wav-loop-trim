@@ -64,6 +64,7 @@ class Analysis:
     sample_rate: int
     channels: int
     bits: int
+    is_float: bool
     frames: int
     duration_s: float
     peak_dbfs: float
@@ -81,6 +82,7 @@ class Analysis:
     step_ratio: float
     loop_verdict: str
     silent: bool = False
+    smpl_loops: List[Dict[str, int]] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
 
     def as_dict(self) -> Dict[str, Any]:
@@ -188,6 +190,7 @@ def analyse(wav: Wav, threshold_db: float = -60.0) -> Analysis:
         sample_rate=wav.sample_rate,
         channels=channels,
         bits=wav.bits,
+        is_float=wav.is_float,
         frames=frames,
         duration_s=wav.duration,
         peak_dbfs=amplitude_to_db(peak),
@@ -205,5 +208,6 @@ def analyse(wav: Wav, threshold_db: float = -60.0) -> Analysis:
         step_ratio=ratio,
         loop_verdict=verdict,
         silent=silent,
+        smpl_loops=[loop.as_dict() for loop in wav.loops()],
         warnings=warnings,
     )

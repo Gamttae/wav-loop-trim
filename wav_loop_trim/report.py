@@ -24,7 +24,13 @@ def format_line(label: str, value: str) -> str:
 
 
 def describe_format(analysis: Analysis) -> str:
-    return "%d-bit PCM, %d ch, %d Hz" % (analysis.bits, analysis.channels, analysis.sample_rate)
+    kind = "float" if analysis.is_float else "PCM"
+    return "%d-bit %s, %d ch, %d Hz" % (
+        analysis.bits,
+        kind,
+        analysis.channels,
+        analysis.sample_rate,
+    )
 
 
 def format_inspect(path: str, analysis: Analysis) -> str:
@@ -60,9 +66,18 @@ def format_inspect(path: str, analysis: Analysis) -> str:
             ),
         ),
     ]
+    if analysis.smpl_loops:
+        lines.append(format_line("smpl", _format_loops(analysis.smpl_loops)))
     for warning in analysis.warnings:
         lines.append(format_line("warning", warning))
     return "\n".join(lines) + "\n"
+
+
+def _format_loops(loops: Sequence[Dict[str, int]]) -> str:
+    parts = [
+        "loop %d %d..%d" % (index, loop["start"], loop["end"]) for index, loop in enumerate(loops)
+    ]
+    return "%d loop(s): %s (end inclusive)" % (len(loops), ", ".join(parts))
 
 
 def format_inspect_batch(results: Sequence[tuple]) -> str:
@@ -139,6 +154,15 @@ def format_trim(
             % (after.loop_jump, fmt_db(after.loop_jump_dbfs), after.loop_verdict),
         )
     )
+    if after.smpl_loops:
+        lines.append(format_line("smpl", _format_loops(after.smpl_loops)))
+    elif before.smpl_loops:
+        lines.append(
+            format_line(
+                "smpl",
+                "%d loop point(s) dropped: outside the kept audio" % len(before.smpl_loops),
+            )
+        )
     return "\n".join(lines) + "\n"
 
 

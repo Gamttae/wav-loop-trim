@@ -170,24 +170,6 @@ def test_twenty_four_bit_negative_values(tmp_path):
         assert actual == pytest.approx(expected, abs=1e-6)
 
 
-def test_float_wav_rejected(tmp_path):
-    # WAVE_FORMAT_IEEE_FLOAT (3) is not PCM; the reader must refuse it clearly.
-    path = tmp_path / "float.wav"
-    fmt = struct.pack("<HHIIHH", 3, 1, 8000, 32000, 4, 32)
-    data = struct.pack("<4f", 0.0, 0.1, 0.2, 0.3)
-    payload = (
-        b"WAVEfmt "
-        + struct.pack("<I", len(fmt))
-        + fmt
-        + b"data"
-        + struct.pack("<I", len(data))
-        + data
-    )
-    path.write_bytes(b"RIFF" + struct.pack("<I", len(payload)) + payload)
-    with pytest.raises(WavError):
-        read_wav(str(path))
-
-
 def test_wave_amplitude_scaling():
     # A full-scale 16-bit square must come back as +/-1.0 (well, +/- 32767/32768).
     samples = [1.0] * 20 + [-1.0] * 20

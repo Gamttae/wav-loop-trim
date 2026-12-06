@@ -182,7 +182,7 @@ def test_module_entrypoint_version():
         check=False,
     )
     assert proc.returncode == 0
-    assert "wav-loop-trim 0.1.0" in proc.stdout
+    assert "wav-loop-trim 0.1.1" in proc.stdout
 
 
 def test_module_entrypoint_inspect(wav_factory):

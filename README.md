@@ -1,8 +1,9 @@
 # wav-loop-trim
 
 A zero-dependency CLI for game audio and sound design: inspect a WAV, find out **why the loop
-clicks**, and write a click-free seamless loop. Standard library only (`wave`, `struct`,
-`math`), Python 3.9+, 8/16/24/32-bit PCM, mono to multichannel.
+clicks**, and write a click-free seamless loop. Standard library only (`struct`, `math`),
+Python 3.9+, 8/16/24/32-bit PCM and 32-bit IEEE float, mono to multichannel. `smpl` loop
+points are carried through a rewrite and shifted to match the trimmed audio.
 
 A loop clicks for one of three reasons: silence padding at the edges, a DC offset, or a seam
 that jumps between the last and first sample. This tool measures all three and fixes them.
@@ -69,6 +70,7 @@ wav-loop-trim loop-points demo.wav --top 5   # candidate start/end sample pairs
 | `dc offset` | mean sample per channel; above ~1% of full scale it is flagged |
 | `silence` | leading/trailing frames at or below `--threshold-db` (default -60) |
 | `loop seam` | the step from the last frame back to the first frame |
+| `smpl` | loop points carried in the file, end sample inclusive (only when the file has a `smpl` chunk) |
 
 Silence is measured after subtracting each channel's **midpoint** — `(min + max) / 2` — not
 the mean. A partial cycle or a single loud transient drags the mean, and a DC-offset file
@@ -97,11 +99,25 @@ same size in a smooth pad is.
 | `--remove-dc` | subtract the per-channel mean |
 | `--crossfade-ms N` | fold N ms of the tail into the head (see below) |
 | `--crossfade-shape` | `equal-power` (default) or `linear` |
-| `--out-bits` | write at 8/16/24/32-bit; default keeps the input depth |
+| `--out-bits` | write at 8/16/24/32-bit; the default keeps the input depth and format (a 32-bit float file stays float), while an explicit `--out-bits` converts float input to integer PCM |
 | `--out` | output file; for a directory input, the output directory (required) |
 
 `trim` writes `<name>.trimmed.wav` next to the source when `--out` is omitted. Processing order
 is DC removal → silence trim → crossfade.
+
+#### Float files and `smpl` loop points
+
+32-bit IEEE float WAV (`format tag 3`, the usual mixdown format for game engines) is read,
+measured and trimmed sample-exact, and written back as float; it also gets the `fact` chunk
+the spec expects. 64-bit float is refused with a message instead of being mis-decoded, and
+`WAVE_FORMAT_EXTENSIBLE` headers are accepted when their subformat is PCM or float.
+
+A `smpl` chunk is preserved and its loop points are moved with the audio: on `--trim-silence`
+every loop start/end shifts by the removed leading frames, on `--crossfade-ms` it is clamped
+to the shortened file, and clamping also applies at the new end of a trimmed file. A loop
+that falls completely outside the kept audio is dropped (and the chunk's loop count follows);
+if no loop is left, the chunk is removed. Other chunks (`LIST`/`INFO`, `cue `) are copied
+through unchanged.
 
 The crossfade folds the **end** of the file into its **beginning**: output sample 0 is the
 first folded tail sample, so playback runs `... last sample → first sample` as one continuous
@@ -141,6 +157,7 @@ Every command takes `--json`, which returns the same numbers for scripting:
       "sample_rate": 48000,
       "channels": 1,
       "bits": 16,
+      "is_float": false,
       "frames": 16763,
       "peak_dbfs": -5.68,
       "rms_dbfs": -10.48,
@@ -150,7 +167,8 @@ Every command takes `--json`, which returns the same numbers for scripting:
       "loop_jump": 0.4075,
       "loop_jump_dbfs": -7.8,
       "step_ratio": 31.14,
-      "loop_verdict": "CLICK"
+      "loop_verdict": "CLICK",
+      "smpl_loops": []
     }
   ]
 }
@@ -161,13 +179,15 @@ crossfade longer than the file).
 
 ## Caveats and limits
 
-- **PCM only.** 8/16/24/32-bit integer PCM. Float WAV (`WAVE_FORMAT_IEEE_FLOAT`), A-law/µ-law,
-  ADPCM, RF64 and W64 are rejected with an error rather than mis-read.
+- **Integer PCM and 32-bit float only.** 8/16/24/32-bit PCM and 32-bit IEEE float are read
+  and written; 64-bit float, A-law/µ-law, ADPCM, RF64 and W64 are rejected with an error
+  rather than mis-read.
 - **The whole file is loaded into memory** as Python floats. Fine for SFX and short loops;
   a 10-minute stereo file needs roughly 10× its size in RAM.
-- **Extra chunks are dropped.** Writing produces a plain `RIFF/WAVE` with `fmt ` and `data`;
-  `smpl` loop markers, `LIST`/`INFO`, cue points and Broadcast Wave metadata do not survive a
-  `trim`. Keep the original.
+- **Chunks survive, their meaning does not always.** `smpl` loop points are shifted and
+  clamped as described above, and `LIST`/`INFO`/`cue ` are copied verbatim — but cue points
+  and marker tables that are *not* in `smpl` are not re-timed, so their sample offsets still
+  point at the old timeline. Broadcast Wave timestamps are copied as they were.
 - **The crossfade changes the file.** It shortens the audio by the fade length and repeats the
   folded tail at the start of every loop. Listen before shipping.
 - **Zero-crossing snapping uses the loudest channel.** In wide stereo or surround, a crossing
@@ -183,7 +203,7 @@ crossfade longer than the file).
 ## Development
 
 ```bash
-python -m pytest        # 109 tests
+python -m pytest        # 131 tests
 ruff check .            # clean
 ```
 

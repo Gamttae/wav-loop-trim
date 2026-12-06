@@ -13,7 +13,7 @@ from .analysis import (
     mean_frame_step,
     midpoint_centers,
 )
-from .wavio import Wav
+from .wavio import Wav, shift_chunks
 
 CROSSFADE_SHAPES = ("equal-power", "linear")
 
@@ -142,7 +142,10 @@ def trim_silence(
     if end - start < 2:
         start, end = first, last + 1
 
-    trimmed = wav.replace(wav.samples[start * channels : end * channels])
+    trimmed = wav.replace(
+        wav.samples[start * channels : end * channels],
+        extra_chunks=shift_chunks(wav.extra_chunks, start, end - start),
+    )
     return trimmed, TrimInfo(
         start_sample=start,
         end_sample=end,
@@ -191,7 +194,7 @@ def crossfade_loop(wav: Wav, ms: float = 20.0, shape: str = "equal-power") -> Wa
                 wav.samples[base + channel] * head_gain
                 + wav.samples[tail_base + channel] * tail_gain
             )
-    return wav.replace(samples)
+    return wav.replace(samples, extra_chunks=shift_chunks(wav.extra_chunks, 0, out_length))
 
 
 def _frame_values(wav: Wav, index: int) -> Sequence[float]:
